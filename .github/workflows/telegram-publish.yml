@@ -8,13 +8,13 @@ on:
       mode:
         description: What to do
         type: choice
-        options: [dry-run, test-channel, announcement, preview-release]
+        options: [dry-run, testers-test, announcement, release-to-channel]
         default: dry-run
       text:
-        description: Approved announcement or sample text
+        description: Approved announcement or preview text
         type: string
       tag:
-        description: Published pre-release tag (preview-release only)
+        description: Published release tag for release-to-channel or dry-run
         type: string
 
 permissions: {}
@@ -24,17 +24,14 @@ concurrency:
 
 jobs:
   publish:
-    if: >-
-      ${{ (github.event_name == 'release' && !github.event.release.prerelease &&
-           !github.event.release.draft) || github.event_name == 'workflow_dispatch' }}
     runs-on: ubuntu-latest
     timeout-minutes: 3
     steps:
       - name: Prepare or send a Telegram post
         env:
           BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-          ENABLED: ${{ vars.TELEGRAM_PUBLISH_ENABLED }}
-          TEST_CHANNEL: ${{ vars.TELEGRAM_TEST_CHANNEL }}
+          MAIN_ENABLED: ${{ vars.TELEGRAM_PUBLISH_ENABLED }}
+          TESTERS_CHAT: ${{ vars.TELEGRAM_TESTERS_CHAT_ID }}
           MODE: ${{ inputs.mode }}
           TEXT_INPUT: ${{ inputs.text }}
           RELEASE_TAG: ${{ inputs.tag }}
@@ -44,7 +41,7 @@ jobs:
 
           env = os.environ
           repo = 'zerk235/subnautica-android-multiplayer'
-          channel = '@subnautica_synk'
+          main_channel = '@subnautica_synk'
 
           def stop(message, code=0):
               print(message)
@@ -61,7 +58,7 @@ jobs:
                   # A Telegram request URL contains the bot token. Never print it.
                   stop('Request failed. Verify the destination or post history before trying again.', 1)
 
-          def release_post(release, preview=False):
+          def release_post(release):
               tag = release['tag_name']
               points = []
               for line in (release.get('body') or '').splitlines():
@@ -69,34 +66,41 @@ jobs:
                       points.append('• ' + line.strip()[2:][:300])
                   if len(points) == 3:
                       break
-              title = 'Тестовая сборка' if preview else 'Новая версия'
+              title = 'Тестовая сборка' if release.get('prerelease') else 'Новая версия'
               url = 'https://github.com/' + repo + '/releases/tag/' + urllib.parse.quote(tag, safe='')
-              return f'{title} Subnautica Multiplayer: {tag}\n\n' + (
-                  '\n'.join(points) + '\n\n' if points else '') + 'Скачать и посмотреть изменения: ' + url
+              details = '\n'.join(points) + '\n\n' if points else ''
+              return f'{title} Subnautica Multiplayer: {tag}\n\n{details}Скачать и посмотреть изменения: {url}'
 
+          event = env['GITHUB_EVENT_NAME']
           mode = env.get('MODE', '')
-          if env['GITHUB_EVENT_NAME'] == 'release':
-              mode = 'release'
+          tag = env.get('RELEASE_TAG', '').strip()
+          text = env.get('TEXT_INPUT', '').strip()
+
+          if event == 'release':
+              mode = 'testers-release'
               with open(env['GITHUB_EVENT_PATH'], encoding='utf-8') as event_file:
-                  release = json.load(event_file)['release']
-              if release.get('draft') or release.get('prerelease'):
-                  stop('Draft or pre-release: skipped.')
-              message = release_post(release)
-          elif mode == 'preview-release':
-              tag = env.get('RELEASE_TAG', '').strip()
+                  payload = json.load(event_file)
+              if payload.get('action') != 'published' or payload['release'].get('draft'):
+                  stop('Not a published release. Nothing sent.')
+              message = release_post(payload['release'])
+          elif event != 'workflow_dispatch':
+              stop('Unsupported event. Nothing sent.', 1)
+          elif mode == 'testers-test':
+              message = 'Проверка бота: новые релизы GitHub будут приходить в этот чат.'
+          elif mode == 'announcement':
+              message = text
+          elif mode == 'release-to-channel' or (mode == 'dry-run' and tag):
               if not tag:
-                  stop('Enter the published pre-release tag.', 1)
+                  stop('Enter the published release tag.', 1)
               release = request('https://api.github.com/repos/' + repo + '/releases/tags/' +
                                 urllib.parse.quote(tag, safe=''))
-              if release.get('draft') or not release.get('prerelease'):
-                  stop('The selected tag is not a published pre-release.', 1)
-              message = release_post(release, preview=True)
-          elif mode in ('dry-run', 'test-channel', 'announcement'):
-              message = env.get('TEXT_INPUT', '').strip()
-              if not message and mode != 'announcement':
-                  message = 'Проверка публикации Subnautica Multiplayer. Это тестовый пост.'
+              if release.get('draft'):
+                  stop('Draft release; nothing sent.', 1)
+              message = release_post(release)
+          elif mode == 'dry-run':
+              message = text or 'Проверка публикации Subnautica Multiplayer.'
           else:
-              stop('Unknown mode.', 1)
+              stop('Unknown mode. Nothing sent.', 1)
 
           if not message or len(message.encode('utf-16-le')) // 2 > 4000:
               stop('Post must contain 1–4000 UTF-16 code units.', 1)
@@ -108,8 +112,22 @@ jobs:
               sys.exit(0)
           if env.get('GITHUB_RUN_ATTEMPT') != '1':
               stop('Rerun skipped to avoid posting twice.')
-          if mode != 'test-channel' and env.get('ENABLED', '').lower() != 'true':
-              stop('Production disabled. No message sent.')
+
+          if mode in ('testers-release', 'testers-test'):
+              destination = 'testers'
+              configured = env.get('TESTERS_CHAT', '').strip()
+              if not configured:
+                  stop('Testers chat not configured. Nothing sent.', 1 if mode == 'testers-test' else 0)
+              if not re.fullmatch(r'@[A-Za-z0-9_]{5,32}|-[1-9][0-9]+', configured):
+                  stop('Set TELEGRAM_TESTERS_CHAT_ID to a group ID or @username.', 1)
+          elif event == 'workflow_dispatch' and mode in ('announcement', 'release-to-channel'):
+              destination = 'main'
+              if env.get('MAIN_ENABLED', '').lower() != 'true':
+                  stop('Main-channel publishing is disabled. Nothing sent.', 1)
+              configured = main_channel
+          else:
+              stop('Unsupported posting route. Nothing sent.', 1)
+
           token = env.get('BOT_TOKEN', '')
           if not token:
               stop('TELEGRAM_BOT_TOKEN is missing.', 1)
@@ -120,16 +138,13 @@ jobs:
                   stop('Telegram rejected the request.', 1)
               return response['result']
 
-          target = channel
-          if mode == 'test-channel':
-              test = env.get('TEST_CHANNEL', '').strip()
-              if not re.fullmatch(r'@[A-Za-z0-9_]{5,32}|-100[0-9]+', test):
-                  stop('Set TELEGRAM_TEST_CHANNEL to a separate channel username or ID.', 1)
-              test_chat = telegram('getChat', {'chat_id': test})
-              prod_chat = telegram('getChat', {'chat_id': channel})
-              if test_chat.get('type') != 'channel' or test_chat['id'] == prod_chat['id']:
-                  stop('Test destination must be a different channel.', 1)
-              target = test_chat['id']
-          result = telegram('sendMessage', {'chat_id': target, 'text': message})
+          chat = telegram('getChat', {'chat_id': configured})
+          if destination == 'testers' and chat.get('type') not in ('group', 'supergroup'):
+              stop('The testers destination is not a group. Nothing sent.', 1)
+          if destination == 'main' and (chat.get('type') != 'channel' or
+                  ('@' + str(chat.get('username', '')).lower()) != main_channel):
+              stop('Unexpected main channel. Nothing sent.', 1)
+
+          result = telegram('sendMessage', {'chat_id': chat['id'], 'text': message})
           print('Message sent. Telegram message ID:', result['message_id'])
           PY
