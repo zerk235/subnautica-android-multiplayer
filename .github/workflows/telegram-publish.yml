@@ -24,6 +24,10 @@ concurrency:
 
 jobs:
   publish:
+    strategy:
+      fail-fast: false
+      matrix:
+        route: [testers, main]
     runs-on: ubuntu-latest
     timeout-minutes: 3
     steps:
@@ -31,6 +35,8 @@ jobs:
         env:
           BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           MAIN_ENABLED: ${{ vars.TELEGRAM_PUBLISH_ENABLED }}
+          AUTO_MAIN_DISABLED: ${{ vars.TELEGRAM_AUTO_PUBLISH_DISABLED }}
+          ROUTE: ${{ matrix.route }}
           TESTERS_CHAT: ${{ vars.TELEGRAM_TESTERS_CHAT_ID }}
           MODE: ${{ inputs.mode }}
           TEXT_INPUT: ${{ inputs.text }}
@@ -73,18 +79,31 @@ jobs:
 
           event = env['GITHUB_EVENT_NAME']
           mode = env.get('MODE', '')
+          route = env['ROUTE']
           tag = env.get('RELEASE_TAG', '').strip()
           text = env.get('TEXT_INPUT', '').strip()
 
           if event == 'release':
-              mode = 'testers-release'
               with open(env['GITHUB_EVENT_PATH'], encoding='utf-8') as event_file:
                   payload = json.load(event_file)
               if payload.get('action') != 'published' or payload['release'].get('draft'):
                   stop('Not a published release. Nothing sent.')
-              message = release_post(payload['release'])
+              release = payload['release']
+              if route == 'testers':
+                  mode = 'testers-release'
+              elif route == 'main':
+                  if release.get('prerelease'):
+                      stop('Pre-release goes only to testers. Nothing sent.')
+                  if env.get('AUTO_MAIN_DISABLED', '').strip().lower() == 'true':
+                      stop('Automatic main-channel publishing is paused. Nothing sent.')
+                  mode = 'stable-to-channel'
+              else:
+                  stop('Unsupported release route. Nothing sent.', 1)
+              message = release_post(release)
           elif event != 'workflow_dispatch':
               stop('Unsupported event. Nothing sent.', 1)
+          elif route != ('testers' if mode == 'testers-test' else 'main'):
+              stop('Other manual route. Nothing sent.')
           elif mode == 'testers-test':
               message = 'Проверка бота: новые релизы GitHub будут приходить в этот чат.'
           elif mode == 'announcement':
@@ -120,6 +139,9 @@ jobs:
                   stop('Testers chat not configured. Nothing sent.', 1 if mode == 'testers-test' else 0)
               if not re.fullmatch(r'@[A-Za-z0-9_]{5,32}|-[1-9][0-9]+', configured):
                   stop('Set TELEGRAM_TESTERS_CHAT_ID to a group ID or @username.', 1)
+          elif event == 'release' and mode == 'stable-to-channel' and route == 'main':
+              destination = 'main'
+              configured = main_channel
           elif event == 'workflow_dispatch' and mode in ('announcement', 'release-to-channel'):
               destination = 'main'
               if env.get('MAIN_ENABLED', '').lower() != 'true':
