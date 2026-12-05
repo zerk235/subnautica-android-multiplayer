@@ -1,0 +1,49 @@
+name: Testers delivery smoke test
+on:
+  push:
+    branches: [automation/telegram-testers-smoke]
+    paths: ['.github/workflows/telegram-testers-smoke.yml']
+
+permissions: {}
+jobs:
+  test:
+    if: github.run_number == 1 && github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Send one message to the configured supergroup only
+        env:
+          BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TEST_GROUP: ${{ vars.TELEGRAM_TESTERS_CHAT_ID }}
+        run: |
+          python3 - <<'PY'
+          import hashlib, json, os, sys, urllib.request
+
+          token = os.environ.get('BOT_TOKEN', '')
+          target = os.environ.get('TEST_GROUP', '').strip()
+          if hashlib.sha256(target.encode()).hexdigest() != '736ce9358c643212c362d2fb9ee3f010c3a00effdfba5686b8b499d651429541':
+              sys.exit('Configured tester group does not match the authorized destination.')
+          if not token:
+              sys.exit('Bot secret is missing.')
+
+          def api(method, payload):
+              try:
+                  request = urllib.request.Request(
+                      'https://api.telegram.org/bot' + token + '/' + method,
+                      data=json.dumps(payload).encode(),
+                      headers={'Content-Type': 'application/json'})
+                  with urllib.request.urlopen(request, timeout=15) as response:
+                      data = json.load(response)
+                  if not data.get('ok'):
+                      sys.exit('Telegram rejected ' + method + '.')
+                  return data['result']
+              except Exception:
+                  sys.exit('Telegram request failed: ' + method + '.')
+
+          chat = api('getChat', {'chat_id': int(target)})
+          if chat.get('type') != 'supergroup' or str(chat.get('id')) != target:
+              sys.exit('Unexpected chat type or ID. Nothing sent.')
+          message = api('sendMessage', {'chat_id': chat['id'],
+              'text': 'Проверка бота: новые релизы Subnautica Multiplayer с GitHub будут приходить в этот чат.'})
+          print('Message sent. Telegram message ID:', message['message_id'])
+          PY
