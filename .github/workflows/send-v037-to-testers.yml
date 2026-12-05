@@ -1,0 +1,100 @@
+name: Send 0.3.37 APK to testers
+on:
+  push:
+    branches: [automation/send-v037-to-testers]
+    paths: ['.github/workflows/send-v037-to-testers.yml']
+
+permissions:
+  contents: write
+
+jobs:
+  publish:
+    if: github.run_number == 1 && github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Fetch and send verified APK to the testers
+        env:
+          BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          GROUP: ${{ vars.TELEGRAM_TESTERS_CHAT_ID }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 - <<'PY'
+          import base64, hashlib, json, os, pathlib, subprocess, sys, tempfile, time
+          import urllib.error, urllib.request, uuid
+
+          env = os.environ
+          bot = env.get('BOT_TOKEN', '')
+          group = env.get('GROUP', '').strip()
+          if not bot or hashlib.sha256(group.encode()).hexdigest() != '736ce9358c643212c362d2fb9ee3f010c3a00effdfba5686b8b499d651429541':
+              sys.exit('Configured tester group or bot secret is missing or incorrect.')
+          api = 'https://api.github.com/repos/zerk235/subnautica-android-multiplayer/contents/'
+
+          def request(url, data=None, headers=None, method=None, limit=12000000):
+              req = urllib.request.Request(url, data=data, headers=headers or {}, method=method)
+              with urllib.request.urlopen(req, timeout=25) as resp:
+                  return resp.read(limit)
+
+          def gh(path, payload=None):
+              heads = {'Authorization': 'Bearer ' + env['GH_TOKEN'],
+                       'Accept': 'application/vnd.github+json',
+                       'Content-Type': 'application/json'}
+              if payload is None:
+                  return json.loads(request(api + path + '?ref=automation/send-v037-to-testers', headers=heads))
+              return json.loads(request(api + path, json.dumps(payload).encode(), heads, 'PUT'))
+
+          def get_chat():
+              body = json.dumps({'chat_id': int(group)}).encode()
+              out = json.loads(request('https://api.telegram.org/bot' + bot + '/getChat', body,
+                                       {'Content-Type': 'application/json'}))
+              if not out.get('ok') or str(out['result'].get('id')) != group or out['result'].get('type') != 'supergroup':
+                  sys.exit('Unexpected chat type or ID. Nothing sent.')
+
+          method = 'preflight'
+          try:
+              get_chat()
+              with tempfile.TemporaryDirectory() as folder:
+                  root = pathlib.Path(folder)
+                  private = root / 'private.pem'
+                  subprocess.run(['openssl', 'genpkey', '-algorithm', 'RSA', '-pkeyopt', 'rsa_keygen_bits:4096',
+                                  '-out', str(private)], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                  public = subprocess.check_output(['openssl', 'pkey', '-in', str(private), '-pubout'])
+                  method = 'publish ephemeral public key'
+                  gh('telegram-v037-public.pem', {'branch': 'automation/send-v037-to-testers', 'message': 'Add ephemeral delivery public key',
+                     'content': base64.b64encode(public).decode()})
+                  method = 'download APK'
+                  apk = request('https://github.com/zerk235/subnautica-android-multiplayer/releases/download/v0.3.37/SNMP-0.3.37-WiFi-ZeroTier-Codes.apk', limit=7325182)
+                  if len(apk) != 7325181 or hashlib.sha256(apk).hexdigest() != '7dd5890ec50b1dff8c8a4bd0c6d972aabc1e5efc6cd59b6edb7c843426540f50':
+                      sys.exit('The APK failed checksum or size verification. Nothing sent.')
+                  method = 'retrieve encrypted caption'
+                  deadline = time.monotonic() + 180
+                  while True:
+                      try:
+                          obj = gh('telegram-v037-caption.b64')
+                          ciphertext = base64.b64decode(base64.b64decode(obj['content']), validate=True)
+                          break
+                      except urllib.error.HTTPError as error:
+                          if error.code != 404 or time.monotonic() >= deadline:
+                              raise
+                      time.sleep(3)
+                  caption = subprocess.check_output(['openssl', 'pkeyutl', '-decrypt', '-inkey', str(private),
+                             '-pkeyopt', 'rsa_padding_mode:oaep', '-pkeyopt', 'rsa_oaep_md:sha256'], input=ciphertext)
+                  if not caption or len(caption.decode('utf-8')) > 1024:
+                      sys.exit('Invalid caption. Nothing sent.')
+                  boundary = uuid.uuid4().hex
+                  parts = []
+                  for name, value in (('chat_id', group.encode()), ('caption', caption)):
+                      parts.append(('--' + boundary + '\r\nContent-Disposition: form-data; name="' +
+                                    name + '"\r\n\r\n').encode() + value + b'\r\n')
+                  parts.append(('--' + boundary + '\r\nContent-Disposition: form-data; name="document"; filename="SNMP-0.3.37-WiFi-ZeroTier-Codes.apk"'
+                                '\r\nContent-Type: application/vnd.android.package-archive\r\n\r\n').encode() + apk + b'\r\n')
+                  parts.append(('--' + boundary + '--\r\n').encode())
+                  method = 'send document'
+                  reply = json.loads(request('https://api.telegram.org/bot' + bot + '/sendDocument',
+                                     b''.join(parts), {'Content-Type': 'multipart/form-data; boundary=' + boundary}))
+                  if not reply.get('ok') or 'document' not in reply['result']:
+                      sys.exit('Telegram did not confirm delivery.')
+                  print('APK sent. Telegram message ID:', reply['result']['message_id'])
+          except Exception:
+              sys.exit('Failed during ' + method + '. Check delivery before retrying.')
+          PY
