@@ -10,7 +10,7 @@
   <img src="assets/subnautica_multiplayer_preview.gif" alt="Players meet at an underwater base and build in a shared world" width="820">
 </div>
 
-## Current update — 0.3.65
+## Current update - 0.3.65
 
 Android 10+ · ARM64 · **No root required** · The game is not included.
 
